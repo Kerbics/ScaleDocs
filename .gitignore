@@ -1,5 +1,5 @@
-.venv/
-__psycache__/
+﻿.venv/
+__pycache__/
 *.pyc
 .env
 uploads/*

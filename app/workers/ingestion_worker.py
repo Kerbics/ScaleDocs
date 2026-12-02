@@ -1,0 +1,335 @@
+import asyncio
+import os
+import socket
+
+from redis.asyncio import Redis
+
+from app.core.config import settings
+from app.core.redis import close_redis, get_redis
+
+from app.db.database import SessionLocal
+from app.models.document import Document, IngestionJob
+
+from app.services.ingestion_service import extract_text
+
+CONSUMER_NAME = f"{socket.gethostname()}-{os.getpid()}"
+
+async def process_message(message_id: str, data:dict) -> None:
+    job_id = data.get("job_id")
+    document_id = data.get("document_id")
+
+    if not job_id or not document_id:
+        raise ValueError(f"Invalid message payload: {data}")
+
+    start_job_processing(job_id, document_id)
+
+    document = get_document_details(document_id)
+
+    extracted_text = extract_text(
+        document["storage_path"],
+        document["content_type"]
+    )
+
+    if not extracted_text.strip():
+        raise ValueError("No text could be extracted from document")
+
+    complete_job(job_id, document_id)
+
+    print(
+        f"Received job: {job_id} | "
+        f"Document: {document_id} | "
+        f"Message: {message_id}"
+    )
+
+def start_job_processing(job_id: str, document_id:str) -> None:
+    db = SessionLocal()
+
+    try:
+        job = db.query(IngestionJob).filter(
+            IngestionJob.id == job_id
+        ).first()
+
+        document = db.query(Document).filter(
+            Document.id == document_id
+        ).first()
+
+        if not job or not document:
+            raise ValueError("Job or document not found")
+
+        if job.document_id != document_id:
+            raise ValueError("Job does not belong to the supplied document")
+
+        job.status = "processing"
+        document.status = "processing"
+        job.attempts +=1
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
+
+
+def get_document_details(document_id: str) -> dict:
+    db = SessionLocal()
+
+    try:
+        document = db.query(Document).filter(
+            Document.id == document_id
+        ).first()
+
+        if not document:
+            raise ValueError(f"Document not found: {document_id}")
+
+        return{
+            "storage_path": document.storage_path,
+            "content_type": document.content_type
+        }
+
+    finally:
+        db.close()
+
+def complete_job(job_id: str, document_id: str) -> None:
+    db = SessionLocal()
+
+    try:
+        job = db.query(IngestionJob).filter(
+            IngestionJob.id == job_id
+        ).first()
+
+        document = db.query(Document).filter(
+            Document.id == document_id
+        ).first()
+
+        if not job or not document:
+            raise ValueError("Job or document not found")
+
+        job.status = "completed"
+        document.status = "completed"
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
+
+def fail_job(job_id: str, document_id: str) -> None:
+    db=SessionLocal()
+
+    try:
+        job = db.query(IngestionJob).filter(
+            IngestionJob.id == job_id
+        ).first()
+
+        document = db.query(Document).filter(
+            Document.id == document_id
+        ).first()
+
+        if job:
+            job.status = "failed"
+
+        if document:
+            document.status = "failed"
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
+
+def get_job_attempts(job_id: str) -> int:
+    db = SessionLocal()
+
+    try:
+        job = db.query(IngestionJob).filter(
+            IngestionJob.id == job_id
+        ).first()
+
+        if not job:
+            raise ValueError(f"Job not found: {job_id}")
+
+        return job.attempts
+
+    finally:
+        db.close()
+
+def retry_job(job_id: str, document_id: str) -> None:
+    db = SessionLocal()
+
+    try:
+        job = db.query(IngestionJob).filter(
+            IngestionJob.id == job_id
+        ).first()
+
+        document = db.query(Document).filter(
+            Document.id == document_id
+        ).first()
+
+        if job:
+            job.status = "retrying"
+
+        if document:
+            document.status = "retrying"
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
+
+async def handle_message(
+        redis: Redis,
+        stream: str,
+        message_id: str,
+        data: dict
+) -> None:
+    job_id = data.get("job_id")
+    document_id = data.get("document_id")
+
+    if not job_id or not document_id:
+        print("Invalid payload. Leaving message pending.")
+        return
+
+    try:
+        attempts = get_job_attempts(job_id)
+
+        if attempts >= settings.MAX_JOB_ATTEMPTS:
+            fail_job(job_id, document_id)
+
+            await redis.xack(
+                stream,
+                settings.REDIS_CONSUMER_GROUP,
+                message_id
+            )
+
+            print(f"Maximum attempts reached. Job failed: {job_id}")
+            return
+
+        await process_message(message_id, data)
+
+        await redis.xack(
+            stream,
+            settings.REDIS_CONSUMER_GROUP,
+            message_id
+        )
+
+        print(f"Acknowledged: {message_id}")
+
+    except Exception as exc:
+        print(f"Failed to process {message_id}: {exc}")
+
+        try:
+            attempts = get_job_attempts(job_id)
+
+            if attempts >= settings.MAX_JOB_ATTEMPTS:
+                fail_job(job_id, document_id)
+
+                await redis.xack(
+                    stream,
+                    settings.REDIS_CONSUMER_GROUP,
+                    message_id
+                )
+
+                print(f"Maximum attempts reached. Job failed: {job_id}")
+
+            else:
+                retry_job(job_id, document_id)
+                print(f"Job will be retried. Attempt: {attempts}")
+
+        except Exception as db_error:
+            print(f"Could not update job status: {db_error}")
+
+async def recover_pending_messages(redis: Redis) -> None:
+    next_id = "0-0"
+
+    while True:
+        next_id, messages, deleted_ids = await redis.xautoclaim(
+            name = settings.REDIS_STREAM_NAME,
+            groupname = settings.REDIS_CONSUMER_GROUP,
+            consumername = CONSUMER_NAME,
+            min_idle_time = 300000,
+            start_id = next_id,
+            count = 10
+        )
+
+        for message_id, data in messages:
+            print(f"Recovering pending message: {message_id}")
+
+            await handle_message(
+                redis,
+                settings.REDIS_STREAM_NAME,
+                message_id,
+                data
+            )
+
+        if next_id == "0-0":
+            break
+
+async def run_worker():
+    redis = get_redis()
+
+    await redis.ping()
+
+    print(f"Worker started: {CONSUMER_NAME}")
+
+    await create_group_if_needed(redis)
+
+    while True:
+
+        await recover_pending_messages(redis)
+
+        messages = await redis.xreadgroup(
+            groupname = settings.REDIS_CONSUMER_GROUP,
+            consumername = CONSUMER_NAME,
+            streams = {settings.REDIS_STREAM_NAME: ">"},
+            count=1,
+            block=5000
+        )
+
+        for stream, entries in messages:
+            for message_id, data in entries:
+                await handle_message(
+                    redis,
+                    stream,
+                    message_id,
+                    data
+                )
+
+async def create_group_if_needed(redis: Redis):
+    from redis.exceptions import ResponseError
+
+    try:
+        await redis.xgroup_create(
+            name=settings.REDIS_STREAM_NAME,
+            groupname=settings.REDIS_CONSUMER_GROUP,
+            id="0",
+            mkstream=True
+        )
+    except ResponseError as exc:
+        if "BUSYGROUP" not in str(exc):
+            raise
+
+async def main():
+    try:
+        await run_worker()
+    finally:
+        await close_redis()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("Worker stopped.")
