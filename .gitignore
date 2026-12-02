@@ -1,0 +1,10 @@
+.venv/
+__psycache__/
+*.pyc
+.env
+uploads/*
+!uploads/.gitkeep
+.pytest_cache/
+qdrant_storage/
+postgres_data/
+redis_data/
