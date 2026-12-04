@@ -1,6 +1,7 @@
 import asyncio
 import os
 import socket
+import hashlib
 
 from redis.asyncio import Redis
 
@@ -8,20 +9,30 @@ from app.core.config import settings
 from app.core.redis import close_redis, get_redis
 
 from app.db.database import SessionLocal
-from app.models.document import Document, IngestionJob
+from app.db.locks import document_lock
+from app.models.document import Document, IngestionJob, DocumentChunk
 
 from app.services.ingestion_service import extract_text
+from app.services.chunking_service import chunk_text
+from app.services.embedding_service import generate_embeddings
+from app.services.vector_service import (
+    create_collection, 
+    store_embeddings, 
+    count_document_vectors
+    )
 
 CONSUMER_NAME = f"{socket.gethostname()}-{os.getpid()}"
 
-async def process_message(message_id: str, data:dict) -> None:
+async def _process_message(message_id: str, data:dict) -> None:
     job_id = data.get("job_id")
     document_id = data.get("document_id")
 
     if not job_id or not document_id:
         raise ValueError(f"Invalid message payload: {data}")
 
-    start_job_processing(job_id, document_id)
+    if not start_job_processing(job_id, document_id):
+        print(f"Skipping ingestion for unavailable document: {document_id}")
+        return
 
     document = get_document_details(document_id)
 
@@ -33,7 +44,35 @@ async def process_message(message_id: str, data:dict) -> None:
     if not extracted_text.strip():
         raise ValueError("No text could be extracted from document")
 
+    chunks = chunk_text(extracted_text)
+
+    if not chunks:
+        raise ValueError("No chunks generated from document")
+
+    save_document_chunks(document_id, chunks)
+
+    embeddings = generate_embeddings(chunks)
+
+    store_embeddings(
+        document_id=document_id,
+        chunks=chunks,
+        embeddings=embeddings
+    )
+
+    postgres_count = count_document_chunks(document_id)
+    qdrant_count = count_document_vectors(document_id)
+
+    if postgres_count != len(chunks) or qdrant_count != len(chunks):
+        raise RuntimeError(
+            f"Ingestion consistency check failed."
+            f"Expected: {len(chunks)}, "
+            f"PostgreSQL: {postgres_count}, "
+            f"Qdrant: {qdrant_count}"
+        )
+
     complete_job(job_id, document_id)
+
+    print(f"Generated {len(chunks)} chunks for document {document_id}")
 
     print(
         f"Received job: {job_id} | "
@@ -41,7 +80,16 @@ async def process_message(message_id: str, data:dict) -> None:
         f"Message: {message_id}"
     )
 
-def start_job_processing(job_id: str, document_id:str) -> None:
+async def process_message(message_id: str, data: dict) -> None:
+    document_id = data.get("document_id")
+
+    if not document_id:
+        raise ValueError("Missing document_id in message")
+
+    with document_lock(document_id):
+        await _process_message(message_id, data)
+
+def start_job_processing(job_id: str, document_id:str) -> bool:
     db = SessionLocal()
 
     try:
@@ -54,16 +102,21 @@ def start_job_processing(job_id: str, document_id:str) -> None:
         ).first()
 
         if not job or not document:
-            raise ValueError("Job or document not found")
+            return False
 
         if job.document_id != document_id:
             raise ValueError("Job does not belong to the supplied document")
+        
+        if document.status == "deleting":
+            return False
+        
 
         job.status = "processing"
         document.status = "processing"
         job.attempts +=1
 
         db.commit()
+        return True
 
     except Exception:
         db.rollback()
@@ -92,6 +145,46 @@ def get_document_details(document_id: str) -> dict:
     finally:
         db.close()
 
+def save_document_chunks(document_id: str, chunks: list[str]) -> None:
+    db=SessionLocal()
+    try:
+        db.query(DocumentChunk).filter(
+            DocumentChunk.document_id == document_id
+        ).delete(synchronize_session=False)
+
+        for index, content in enumerate(chunks):
+            content_hash = hashlib.sha256(
+                content.encode("utf-8")
+            ).hexdigest()
+
+            db.add(DocumentChunk(
+                document_id = document_id,
+                chunk_index = index,
+                content = content,
+                content_hash = content_hash
+            ))
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
+
+def count_document_chunks(document_id: str) -> int:
+    db = SessionLocal()
+
+    try:
+        return db.query(DocumentChunk).filter(
+            DocumentChunk.document_id == document_id
+        ).count()
+
+    finally:
+        db.close()
+
+
 def complete_job(job_id: str, document_id: str) -> None:
     db = SessionLocal()
 
@@ -107,6 +200,8 @@ def complete_job(job_id: str, document_id: str) -> None:
         if not job or not document:
             raise ValueError("Job or document not found")
 
+        if document.status == "deleting":
+            raise ValueError("Cannot complete a document being deleted")
         job.status = "completed"
         document.status = "completed"
 
@@ -146,7 +241,7 @@ def fail_job(job_id: str, document_id: str) -> None:
     finally:
         db.close()
 
-def get_job_attempts(job_id: str) -> int:
+def get_job_attempts(job_id: str) -> int | None:
     db = SessionLocal()
 
     try:
@@ -155,7 +250,7 @@ def get_job_attempts(job_id: str) -> int:
         ).first()
 
         if not job:
-            raise ValueError(f"Job not found: {job_id}")
+            return None
 
         return job.attempts
 
@@ -189,6 +284,17 @@ def retry_job(job_id: str, document_id: str) -> None:
     finally:
         db.close()
 
+def job_exists(job_id: str) -> bool:
+    db = SessionLocal()
+
+    try:
+        return db.query(IngestionJob.id).filter(
+            IngestionJob.id == job_id
+        ).first() is not None
+
+    finally:
+        db.close()
+
 async def handle_message(
         redis: Redis,
         stream: str,
@@ -202,8 +308,28 @@ async def handle_message(
         print("Invalid payload. Leaving message pending.")
         return
 
+    if not job_exists(job_id):
+        print(f"Skipping stale Redis message: {message_id}")
+
+        await redis.xack(
+            stream,
+            settings.REDIS_CONSUMER_GROUP,
+            message_id
+        )
+        return
+
     try:
         attempts = get_job_attempts(job_id)
+
+        if attempts is None:
+            print(f"Job was deleted: {job_id}")
+
+            await redis.xack(
+                stream,
+                settings.REDIS_CONSUMER_GROUP,
+                message_id
+            )
+            return
 
         if attempts >= settings.MAX_JOB_ATTEMPTS:
             fail_job(job_id, document_id)
@@ -232,6 +358,16 @@ async def handle_message(
 
         try:
             attempts = get_job_attempts(job_id)
+
+            if attempts is None:
+                print(f"Job was deleted during processing: {job_id}")
+
+                await redis.xack(
+                    stream,
+                    settings.REDIS_CONSUMER_GROUP,
+                    message_id
+                )
+                return
 
             if attempts >= settings.MAX_JOB_ATTEMPTS:
                 fail_job(job_id, document_id)

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.database import get_db
 from app.models.document import Document, IngestionJob
+from app.services.deletion_service import delete_document
 
 import traceback
 
@@ -32,7 +33,7 @@ def upload_document(
     allowed_types = {
         "application/pdf",
         "text/plain",
-        "application/vnd.openxmlformats-officialdocument.wordprocessingml.document"
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     }
 
     if file.content_type not in allowed_types:
@@ -104,7 +105,7 @@ def upload_document(
         db.commit()
 
         redis_client.xadd(
-            "scaledocs:ingestion",
+            settings.REDIS_STREAM_NAME,
             {
                 "job_id": job_id,
                 "document_id": document_id
@@ -129,3 +130,29 @@ def upload_document(
         "job_id": job_id,
         "status": "queued"
     }
+
+@router.delete("/documents/{document_id}")
+def delete_document_endpoint(document_id: str):
+
+    try:
+        deleted = delete_document(document_id)
+
+        if not deleted:
+            raise HTTPException(
+                status_code=404,
+                detail="Document not found"
+            )
+
+        return {
+            "message": "Document deleted successfully",
+            "document_id": document_id
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Document deletion failed: {str(exc)}"
+        )

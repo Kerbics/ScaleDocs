@@ -1,8 +1,11 @@
 import uuid
 
-from sqlalchemy import String,DateTime, Integer
-from sqlalchemy import ForeignKey, func
+from sqlalchemy import (
+    String, DateTime, Integer, Text, UniqueConstraint, 
+    ForeignKey, func, Computed, Index
+    )
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.dialects.postgresql import TSVECTOR
 
 from app.db.database import Base
 
@@ -56,6 +59,56 @@ class IngestionJob(Base):
         Integer,
         default=0
     )
+
+    created_at: Mapped[DateTime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now()
+    )
+
+class DocumentChunk(Base):
+    __tablename__ = "document_chunks"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "document_id",
+            "chunk_index",
+            name= "uq_document_chunk_index"
+        ),
+        Index(
+            "ix_document_chunks_search",
+            "search_vector",
+            postgresql_using="gin"
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid.uuid4())
+    )
+
+    document_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("documents.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True
+    )
+
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+
+    content_hash: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        index=True
+    )
+
+    search_vector: Mapped[str] = mapped_column(
+        TSVECTOR,
+        Computed("to_tsvector('english', content)", persisted=True)
+    )
+
 
     created_at: Mapped[DateTime] = mapped_column(
         DateTime(timezone=True),
