@@ -94,7 +94,8 @@ def start_job_processing(job_id: str, document_id:str) -> bool:
 
     try:
         job = db.query(IngestionJob).filter(
-            IngestionJob.id == job_id
+            IngestionJob.id == job_id,
+            IngestionJob.document_id == document_id
         ).first()
 
         document = db.query(Document).filter(
@@ -104,12 +105,11 @@ def start_job_processing(job_id: str, document_id:str) -> bool:
         if not job or not document:
             return False
 
-        if job.document_id != document_id:
-            raise ValueError("Job does not belong to the supplied document")
-        
-        if document.status == "deleting":
+        if job.status == "completed":
             return False
-        
+
+        if document.status in ("completed", "deleting"):
+            return False     
 
         job.status = "processing"
         document.status = "processing"
@@ -190,7 +190,8 @@ def complete_job(job_id: str, document_id: str) -> None:
 
     try:
         job = db.query(IngestionJob).filter(
-            IngestionJob.id == job_id
+            IngestionJob.id == job_id,
+            IngestionJob.document_id == document_id
         ).first()
 
         document = db.query(Document).filter(
@@ -215,82 +216,110 @@ def complete_job(job_id: str, document_id: str) -> None:
         db.close()
 
 def fail_job(job_id: str, document_id: str) -> None:
-    db=SessionLocal()
+    with document_lock(document_id):
+        db=SessionLocal()
 
-    try:
-        job = db.query(IngestionJob).filter(
-            IngestionJob.id == job_id
-        ).first()
+        try:
+            job = db.query(IngestionJob).filter(
+                IngestionJob.id == job_id,
+                IngestionJob.document_id == document_id
+            ).first()
 
-        document = db.query(Document).filter(
-            Document.id == document_id
-        ).first()
+            document = db.query(Document).filter(
+                Document.id == document_id
+            ).first()
 
-        if job:
+            if not job or not document:
+                return
+
+            if document.status == "deleting":
+                return
+
+            if document.status == "completed":
+                job.status = "completed"
+                db.commit()
+                return
+
+            if job.status == "completed":
+                return
+
             job.status = "failed"
-
-        if document:
             document.status = "failed"
 
-        db.commit()
+            db.commit()
 
-    except Exception:
-        db.rollback()
-        raise
+        except Exception:
+            db.rollback()
+            raise
 
-    finally:
-        db.close()
-
-def get_job_attempts(job_id: str) -> int | None:
-    db = SessionLocal()
-
-    try:
-        job = db.query(IngestionJob).filter(
-            IngestionJob.id == job_id
-        ).first()
-
-        if not job:
-            return None
-
-        return job.attempts
-
-    finally:
-        db.close()
+        finally:
+            db.close()
 
 def retry_job(job_id: str, document_id: str) -> None:
-    db = SessionLocal()
+    with document_lock(document_id):
+        db = SessionLocal()
 
-    try:
-        job = db.query(IngestionJob).filter(
-            IngestionJob.id == job_id
-        ).first()
+        try:
+            job = db.query(IngestionJob).filter(
+                IngestionJob.id == job_id,
+                IngestionJob.document_id == document_id
+            ).first()
 
-        document = db.query(Document).filter(
-            Document.id == document_id
-        ).first()
+            document = db.query(Document).filter(
+                Document.id == document_id
+            ).first()
 
-        if job:
+            if not job or not document:
+                return
+
+            if document.status == "deleting":
+                return
+
+            if document.status == "completed":
+                job.status = "completed"
+                db.commit()
+                return
+
+            if job.status == "completed":
+                return
+
             job.status = "retrying"
-
-        if document:
             document.status = "retrying"
 
-        db.commit()
 
-    except Exception:
-        db.rollback()
-        raise
+            db.commit()
 
-    finally:
-        db.close()
+        except Exception:
+            db.rollback()
+            raise
 
-def job_exists(job_id: str) -> bool:
+        finally:
+            db.close()
+
+def get_job_state(job_id: str, document_id: str) -> dict | None:
     db = SessionLocal()
 
     try:
-        return db.query(IngestionJob.id).filter(
-            IngestionJob.id == job_id
-        ).first() is not None
+        result = (
+            db.query(IngestionJob, Document)
+            .join(Document, IngestionJob.document_id == Document.id)
+            .filter(
+                IngestionJob.id == job_id,
+                IngestionJob.document_id == document_id
+            )
+            .first()
+        )
+
+        if not result:
+            return None
+
+        job, document = result
+
+        return {
+            "attempts": job.attempts,
+            "job_status": job.status,
+            "document_status": document.status
+        }
 
     finally:
         db.close()
@@ -308,22 +337,11 @@ async def handle_message(
         print("Invalid payload. Leaving message pending.")
         return
 
-    if not job_exists(job_id):
-        print(f"Skipping stale Redis message: {message_id}")
-
-        await redis.xack(
-            stream,
-            settings.REDIS_CONSUMER_GROUP,
-            message_id
-        )
-        return
-
     try:
-        attempts = get_job_attempts(job_id)
+        state = get_job_state(job_id, document_id)
 
-        if attempts is None:
-            print(f"Job was deleted: {job_id}")
-
+        if state is None:
+            print(f"Skipping stale Redis message: {message_id}")
             await redis.xack(
                 stream,
                 settings.REDIS_CONSUMER_GROUP,
@@ -331,7 +349,19 @@ async def handle_message(
             )
             return
 
-        if attempts >= settings.MAX_JOB_ATTEMPTS:
+        if (
+            state["job_status"] == "completed"
+            or state["document_status"] in ("completed", "deleting")
+        ):
+            print(f"Skipping already completed or deleting document: {document_id}")
+            await redis.xack(
+                stream,
+                settings.REDIS_CONSUMER_GROUP,
+                message_id
+            )
+            return
+
+        if state["attempts"] >= settings.MAX_JOB_ATTEMPTS:
             fail_job(job_id, document_id)
 
             await redis.xack(
@@ -357,9 +387,9 @@ async def handle_message(
         print(f"Failed to process {message_id}: {exc}")
 
         try:
-            attempts = get_job_attempts(job_id)
+            state = get_job_state(job_id, document_id)
 
-            if attempts is None:
+            if state is None:
                 print(f"Job was deleted during processing: {job_id}")
 
                 await redis.xack(
@@ -369,7 +399,19 @@ async def handle_message(
                 )
                 return
 
-            if attempts >= settings.MAX_JOB_ATTEMPTS:
+            if (
+                state["job_status"] == "completed"
+                or state["document_status"] in ("completed", "deleting")
+            ):
+
+                await redis.xack(
+                    stream,
+                    settings.REDIS_CONSUMER_GROUP,
+                    message_id
+                )
+                return
+
+            if state["attempts"] >= settings.MAX_JOB_ATTEMPTS:
                 fail_job(job_id, document_id)
 
                 await redis.xack(
@@ -379,10 +421,10 @@ async def handle_message(
                 )
 
                 print(f"Maximum attempts reached. Job failed: {job_id}")
-
+            
             else:
                 retry_job(job_id, document_id)
-                print(f"Job will be retried. Attempt: {attempts}")
+                print(f"Job will be retried. Attempt: {state['attempts']}")
 
         except Exception as db_error:
             print(f"Could not update job status: {db_error}")
