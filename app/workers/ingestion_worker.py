@@ -14,7 +14,6 @@ from app.models.document import Document, IngestionJob, DocumentChunk
 
 from app.services.ingestion_service import extract_text
 from app.services.chunking_service import chunk_text
-from app.services.embedding_service import generate_embeddings
 from app.services.vector_service import (
     create_collection, 
     store_embeddings, 
@@ -50,6 +49,8 @@ async def _process_message(message_id: str, data:dict) -> None:
         raise ValueError("No chunks generated from document")
 
     save_document_chunks(document_id, chunks)
+
+    from app.services.embedding_service import generate_embeddings
 
     embeddings = generate_embeddings(chunks)
 
@@ -429,7 +430,10 @@ async def handle_message(
         except Exception as db_error:
             print(f"Could not update job status: {db_error}")
 
-async def recover_pending_messages(redis: Redis) -> None:
+async def recover_pending_messages(
+        redis: Redis,
+        min_idle_time_ms: int = 300000
+        ) -> None:
     next_id = "0-0"
 
     while True:
@@ -437,7 +441,7 @@ async def recover_pending_messages(redis: Redis) -> None:
             name = settings.REDIS_STREAM_NAME,
             groupname = settings.REDIS_CONSUMER_GROUP,
             consumername = CONSUMER_NAME,
-            min_idle_time = 300000,
+            min_idle_time = min_idle_time_ms,
             start_id = next_id,
             count = 10
         )

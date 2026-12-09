@@ -12,7 +12,7 @@ class Settings(BaseSettings):
     REDIS_STREAM_NAME: str = "scaledocs:ingestion"
     REDIS_CONSUMER_GROUP: str = "scaledocs-workers"
 
-    QDRANT_URL: str = "https;//localhost:6333"
+    QDRANT_URL: str = "http://localhost:6333"
     QDRANT_COLLECTION: str = "scaledocs_documents"
 
     MAX_JOB_ATTEMPTS: int = 3
