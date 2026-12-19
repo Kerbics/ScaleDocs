@@ -10,13 +10,18 @@ from app.core.redis import close_redis, get_redis
 
 from app.db.database import SessionLocal
 from app.db.locks import document_lock
-from app.models.document import Document, IngestionJob, DocumentChunk
+from app.models.document import (
+    Document,
+    IngestionJob,
+    DocumentChunk,
+    DocumentSection
+)
 
 from app.services.ingestion_service import extract_text
-from app.services.chunking_service import chunk_text
+from app.services.chunking_service import build_hierarchical_chunks
 from app.services.vector_service import (
-    create_collection, 
-    store_embeddings, 
+    create_collection,
+    store_embeddings,
     count_document_vectors
     )
 
@@ -43,12 +48,14 @@ async def _process_message(message_id: str, data:dict) -> None:
     if not extracted_text.strip():
         raise ValueError("No text could be extracted from document")
 
-    chunks = chunk_text(extracted_text)
+    parents, child_chunks = build_hierarchical_chunks(extracted_text)
 
-    if not chunks:
-        raise ValueError("No chunks generated from document")
+    if not parents or not child_chunks:
+        raise ValueError("No hierarchical chunks generated from document")
 
-    save_document_chunks(document_id, chunks)
+    chunks = [child.content for child in child_chunks]
+
+    save_document_chunks(document_id, parents, child_chunks)
 
     from app.services.embedding_service import generate_embeddings
 
@@ -110,7 +117,7 @@ def start_job_processing(job_id: str, document_id:str) -> bool:
             return False
 
         if document.status in ("completed", "deleting"):
-            return False     
+            return False
 
         job.status = "processing"
         document.status = "processing"
@@ -146,24 +153,61 @@ def get_document_details(document_id: str) -> dict:
     finally:
         db.close()
 
-def save_document_chunks(document_id: str, chunks: list[str]) -> None:
-    db=SessionLocal()
+def save_document_chunks(document_id: str, parents, child_chunks) -> None:
+    db = SessionLocal()
+
     try:
         db.query(DocumentChunk).filter(
             DocumentChunk.document_id == document_id
         ).delete(synchronize_session=False)
 
-        for index, content in enumerate(chunks):
+        db.query(DocumentSection).filter(
+            DocumentSection.document_id == document_id
+        ).delete(synchronize_session=False)
+
+        section_rows = []
+
+        for parent in parents:
+            section_rows.append(
+                DocumentSection(
+                    document_id=document_id,
+                    section_index=parent.parent_index,
+                    title=parent.title[:255],
+                    content=parent.content
+                )
+            )
+
+        db.add_all(section_rows)
+        db.flush()
+
+        # Map parser parent indexes to persisted database IDs.
+        parent_ids = {
+            section.section_index: section.id
+            for section in section_rows
+        }
+
+        # Persist children with their parent references.
+        for child in child_chunks:
             content_hash = hashlib.sha256(
-                content.encode("utf-8")
+                child.content.encode("utf-8")
             ).hexdigest()
 
-            db.add(DocumentChunk(
-                document_id = document_id,
-                chunk_index = index,
-                content = content,
-                content_hash = content_hash
-            ))
+            parent_id = parent_ids.get(child.parent_index)
+
+            if parent_id is None:
+                raise ValueError(
+                    f"Missing parent section: {child.parent_index}"
+                )
+
+            db.add(
+                DocumentChunk(
+                    document_id=document_id,
+                    chunk_index=child.chunk_index,
+                    parent_id=parent_id,
+                    content=child.content,
+                    content_hash=content_hash
+                )
+            )
 
         db.commit()
 
@@ -422,7 +466,7 @@ async def handle_message(
                 )
 
                 print(f"Maximum attempts reached. Job failed: {job_id}")
-            
+
             else:
                 retry_job(job_id, document_id)
                 print(f"Job will be retried. Attempt: {state['attempts']}")

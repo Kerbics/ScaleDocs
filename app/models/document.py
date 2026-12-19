@@ -1,7 +1,7 @@
 import uuid
 
 from sqlalchemy import (
-    String, DateTime, Integer, Text, UniqueConstraint, 
+    String, DateTime, Integer, Text, UniqueConstraint,
     ForeignKey, func, Computed, Index
     )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -94,6 +94,17 @@ class DocumentChunk(Base):
         index=True
     )
 
+    parent_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey(
+            "document_sections.id",
+            name="fk_document_chunks_parents_id",
+            ondelete="CASCADE"
+        ),
+        nullable=True,
+        index=True
+    )
+
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
 
     content: Mapped[str] = mapped_column(Text, nullable=False)
@@ -109,6 +120,39 @@ class DocumentChunk(Base):
         Computed("to_tsvector('english', content)", persisted=True)
     )
 
+
+    created_at: Mapped[DateTime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now()
+    )
+
+class DocumentSection(Base):
+    __tablename__ = "document_sections"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "document_id",
+            "section_index",
+            name="uq_document_section_index"
+        ),
+        Index("ix_document_section_document_id", "document_id"),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid.uuid4())
+    )
+
+    document_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("documents.id", ondelete="CASCADE"),
+        nullable=False
+    )
+
+    section_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
 
     created_at: Mapped[DateTime] = mapped_column(
         DateTime(timezone=True),
