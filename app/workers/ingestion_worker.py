@@ -17,8 +17,11 @@ from app.models.document import (
     DocumentSection
 )
 
-from app.services.ingestion_service import extract_text
-from app.services.chunking_service import build_hierarchical_chunks
+from app.services.ingestion_service import extract_text, extract_pdf_layout
+from app.services.chunking_service import (
+    build_hierarchical_chunks,
+    build_structured_hierarchical_chunks,
+)
 from app.services.vector_service import (
     create_collection,
     store_embeddings,
@@ -39,23 +42,57 @@ async def _process_message(message_id: str, data:dict) -> None:
         return
 
     document = get_document_details(document_id)
+    content_type = document["content_type"]
 
-    extracted_text = extract_text(
-        document["storage_path"],
-        document["content_type"]
-    )
+    if (
+        content_type
+        and content_type.lower().split(";")[0].strip()
+        == "application/pdf"
+    ):
+        extracted_document = extract_pdf_layout(
+            document["storage_path"]
+        )
 
-    if not extracted_text.strip():
-        raise ValueError("No text could be extracted from document")
+        if not extracted_document.pages or not any(
+            block.text.strip()
+            for page in extracted_document.pages
+            for block in page.blocks
+        ):
+            raise ValueError(
+                "No text could be extracted from document"
+            )
 
-    parents, child_chunks = build_hierarchical_chunks(extracted_text)
+        parents, child_chunks = build_structured_hierarchical_chunks(
+            extracted_document
+        )
+
+    else:
+        extracted_text = extract_text(
+            document["storage_path"],
+            content_type
+        )
+
+        if not extracted_text.strip():
+            raise ValueError(
+                "No text could be extracted from document"
+            )
+
+        parents, child_chunks = build_hierarchical_chunks(
+            extracted_text
+        )
 
     if not parents or not child_chunks:
-        raise ValueError("No hierarchical chunks generated from document")
+        raise ValueError(
+            "No hierarchical chunks generated from document"
+        )
 
     chunks = [child.content for child in child_chunks]
 
-    save_document_chunks(document_id, parents, child_chunks)
+    save_document_chunks(
+        document_id,
+        parents,
+        child_chunks
+    )
 
     from app.services.embedding_service import generate_embeddings
 
@@ -72,7 +109,7 @@ async def _process_message(message_id: str, data:dict) -> None:
 
     if postgres_count != len(chunks) or qdrant_count != len(chunks):
         raise RuntimeError(
-            f"Ingestion consistency check failed."
+            f"Ingestion consistency check failed. "
             f"Expected: {len(chunks)}, "
             f"PostgreSQL: {postgres_count}, "
             f"Qdrant: {qdrant_count}"
@@ -80,7 +117,9 @@ async def _process_message(message_id: str, data:dict) -> None:
 
     complete_job(job_id, document_id)
 
-    print(f"Generated {len(chunks)} chunks for document {document_id}")
+    print(
+        f"Generated {len(chunks)} chunks for document {document_id}"
+    )
 
     print(
         f"Received job: {job_id} | "

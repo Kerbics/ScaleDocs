@@ -1,5 +1,8 @@
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+from app.services import embedding_service
 from app.workers import ingestion_worker as worker
 
 
@@ -203,3 +206,202 @@ def test_stale_message_is_acknowledged(monkeypatch):
 
     assert len(redis.acks) == 1
     assert redis.acks[0][2] == "7-0"
+
+def _run_extraction_routing_case(monkeypatch, content_type):
+    extracted_document = SimpleNamespace(
+        pages=[
+            SimpleNamespace(
+                page_number=1,
+                blocks=[
+                    SimpleNamespace(
+                        text="PDF extracted content",
+                        block_type="text",
+                        table_rows=[],
+                    )
+                ],
+            )
+        ]
+    )
+
+    pdf_extractor = Mock(return_value=extracted_document)
+
+    text_extractor = Mock(
+        return_value="Sample document content for testing extraction routing."
+    )
+
+    parents = [
+        SimpleNamespace(
+            parent_index=0,
+            title="Document",
+            content="Sample document content",
+        )
+    ]
+
+    child_chunks = [
+        SimpleNamespace(
+            chunk_index=0,
+            parent_index=0,
+            content="Sample document content",
+        )
+    ]
+
+    structured_chunker = Mock(
+        return_value=(parents, child_chunks)
+    )
+
+    standard_chunker = Mock(
+        return_value=(parents, child_chunks)
+    )
+
+    monkeypatch.setattr(
+        worker,
+        "start_job_processing",
+        lambda job_id, document_id: True,
+    )
+
+    monkeypatch.setattr(
+        worker,
+        "get_document_details",
+        lambda document_id: {
+            "storage_path": "uploads/test_document",
+            "content_type": content_type,
+        },
+    )
+
+    monkeypatch.setattr(
+        worker, "extract_pdf_layout", pdf_extractor
+    )
+    monkeypatch.setattr(
+        worker, "extract_text", text_extractor
+    )
+
+    monkeypatch.setattr(
+        worker,
+        "build_structured_hierarchical_chunks",
+        structured_chunker,
+    )
+    monkeypatch.setattr(
+        worker,
+        "build_hierarchical_chunks",
+        standard_chunker,
+    )
+
+    monkeypatch.setattr(
+        worker, "save_document_chunks", lambda *args: None
+    )
+    monkeypatch.setattr(
+        worker, "store_embeddings", lambda **kwargs: None
+    )
+    monkeypatch.setattr(
+        worker, "count_document_chunks", lambda document_id: 1
+    )
+    monkeypatch.setattr(
+        worker, "count_document_vectors", lambda document_id: 1
+    )
+    monkeypatch.setattr(
+        worker,
+        "complete_job",
+        lambda job_id, document_id: None,
+    )
+
+    monkeypatch.setattr(
+        embedding_service,
+        "generate_embeddings",
+        lambda chunks: [[0.1] * 384 for _ in chunks],
+    )
+
+    run(
+        worker._process_message(
+            "test-message",
+            {
+                "job_id": "test-job",
+                "document_id": "test-document",
+            },
+        )
+    )
+
+    return (
+        pdf_extractor,
+        text_extractor,
+        structured_chunker,
+        standard_chunker,
+        extracted_document,
+    )
+
+
+def test_pdf_uses_layout_aware_extraction(monkeypatch):
+    (
+        pdf_extractor,
+        text_extractor,
+        structured_chunker,
+        standard_chunker,
+        extracted_document,
+    ) = _run_extraction_routing_case(
+        monkeypatch,
+        "application/pdf",
+    )
+
+    pdf_extractor.assert_called_once_with(
+        "uploads/test_document"
+    )
+    text_extractor.assert_not_called()
+
+    structured_chunker.assert_called_once_with(
+        extracted_document
+    )
+    standard_chunker.assert_not_called()
+
+
+def test_txt_uses_standard_extraction(monkeypatch):
+    (
+        pdf_extractor,
+        text_extractor,
+        structured_chunker,
+        standard_chunker,
+        _,
+    ) = _run_extraction_routing_case(
+        monkeypatch,
+        "text/plain",
+    )
+
+    pdf_extractor.assert_not_called()
+
+    text_extractor.assert_called_once_with(
+        "uploads/test_document",
+        "text/plain",
+    )
+
+    standard_chunker.assert_called_once_with(
+        "Sample document content for testing extraction routing."
+    )
+    structured_chunker.assert_not_called()
+
+
+def test_docx_uses_standard_extraction(monkeypatch):
+    content_type = (
+        "application/vnd.openxmlformats-officedocument."
+        "wordprocessingml.document"
+    )
+
+    (
+        pdf_extractor,
+        text_extractor,
+        structured_chunker,
+        standard_chunker,
+        _,
+    ) = _run_extraction_routing_case(
+        monkeypatch,
+        content_type,
+    )
+
+    pdf_extractor.assert_not_called()
+
+    text_extractor.assert_called_once_with(
+        "uploads/test_document",
+        content_type,
+    )
+
+    standard_chunker.assert_called_once_with(
+        "Sample document content for testing extraction routing."
+    )
+    structured_chunker.assert_not_called()
