@@ -3,7 +3,7 @@ import pymupdf
 
 from docx import Document as DocxDocument
 
-from app.services.ingestion_service import extract_text
+from app.services.ingestion_service import extract_text, extract_pdf_layout
 
 
 PDF_TYPE = "application/pdf"
@@ -209,3 +209,125 @@ def test_mixed_pdf_uses_partial_ocr(tmp_path, monkeypatch):
     assert calls == [
         {"language": "eng", "dpi": 150, "full": False}
     ]
+
+def test_extract_pdf_layout_preserves_page_and_block_metadata(tmp_path):
+    file_path = tmp_path / "layout.pdf"
+
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=595, height=842)
+
+        page.insert_text(
+            (72, 72),
+            "Introduction"
+        )
+
+        page.insert_text(
+            (72, 120),
+            "This document contains structured text."
+        )
+
+        pdf.save(file_path)
+
+    result = extract_pdf_layout(str(file_path))
+
+    assert len(result.pages) == 1
+
+    page = result.pages[0]
+
+    assert page.page_number == 1
+    assert page.width == 595
+    assert page.height == 842
+
+    assert len(page.blocks) >= 2
+    assert all(block.bbox for block in page.blocks)
+    assert "Introduction" in result.to_text()
+    assert "structured text" in result.to_text()
+
+def test_extract_pdf_layout_preserves_columns_and_table(tmp_path):
+    file_path = tmp_path / "columns_and_table.pdf"
+
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=612, height=792)
+
+        page.insert_text((50, 50), "DOCUMENT LAYOUT TEST", fontsize=18)
+
+        page.insert_text((50, 100), "LEFT COLUMN", fontsize=13)
+        page.insert_text((50, 125), "Left paragraph one.", fontsize=11)
+        page.insert_text((50, 145), "Left paragraph two.", fontsize=11)
+
+        page.insert_text((330, 100), "RIGHT COLUMN", fontsize=13)
+        page.insert_text((330, 125), "Right paragraph one.", fontsize=11)
+        page.insert_text((330, 145), "Right paragraph two.", fontsize=11)
+
+        rows = [
+            ["Name", "Department", "Experience"],
+            ["Abhinav", "Engineering", "1 year"],
+            ["Alex", "Research", "2 years"],
+        ]
+
+        x0, y0 = 50, 220
+        col_widths = [150, 180, 150]
+        row_height = 35
+
+        for row_index, row in enumerate(rows):
+            y = y0 + row_index * row_height
+            x = x0
+
+            for col_index, value in enumerate(row):
+                width = col_widths[col_index]
+
+                page.draw_rect(
+                    pymupdf.Rect(x, y, x + width, y + row_height),
+                    width=0.8
+                )
+
+                page.insert_text(
+                    (x + 8, y + 22),
+                    value,
+                    fontsize=10
+                )
+
+                x += width
+
+        page.insert_text(
+            (50, 370),
+            "This paragraph appears below the table.",
+            fontsize=11
+        )
+
+        pdf.save(file_path)
+
+    result = extract_pdf_layout(str(file_path))
+
+    blocks = result.pages[0].blocks
+    block_texts = [block.text for block in blocks]
+
+    assert block_texts.index("LEFT COLUMN") < block_texts.index(
+        "Left paragraph one."
+    )
+    assert block_texts.index("Left paragraph one.") < block_texts.index(
+        "Left paragraph two."
+    )
+    assert block_texts.index("Left paragraph two.") < block_texts.index(
+        "RIGHT COLUMN"
+    )
+    assert block_texts.index("RIGHT COLUMN") < block_texts.index(
+        "Right paragraph one."
+    )
+
+    table_blocks = [
+        block for block in blocks
+        if block.block_type == "table"
+    ]
+
+    assert len(table_blocks) == 1
+
+    assert table_blocks[0].table_rows == [
+        ["Name", "Department", "Experience"],
+        ["Abhinav", "Engineering", "1 year"],
+        ["Alex", "Research", "2 years"],
+    ]
+
+    assert block_texts.index(table_blocks[0].text) < block_texts.index(
+        "This paragraph appears below the table."
+    )

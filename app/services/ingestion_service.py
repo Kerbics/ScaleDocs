@@ -10,6 +10,45 @@ from docx.text.paragraph import Paragraph
 from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
 
+from dataclasses import dataclass, field
+
+@dataclass
+class ExtractedBlock:
+    block_index: int
+    block_type: str
+    text: str
+    bbox: tuple[float, float, float, float]
+    table_rows: list[list[str]] = field(default_factory=list)
+
+@dataclass
+class ExtractedPage:
+    page_number: int
+    width: float
+    height: float
+    blocks: list[ExtractedBlock] = field(default_factory=list)
+
+@dataclass
+class ExtractedDocument:
+    pages: list[ExtractedPage]
+
+    def to_text(self) -> str:
+        output = []
+
+        for page in self.pages:
+            page_text = [
+                block.text
+                for block in page.blocks
+                if block.text.strip()
+            ]
+
+            if page_text:
+                output.append(
+                    f"[Page {page.page_number}]\n"
+                    + "\n\n".join(page_text)
+                )
+
+        return "\n\n".join(output)
+
 def extract_text(storage_path: str, content_type: str) -> str:
     file_path = Path(storage_path)
 
@@ -91,6 +130,252 @@ def extract_text(storage_path: str, content_type: str) -> str:
         return "\n\n".join(content)
 
     raise ValueError(f"Unsupported content type: {content_type}")
+
+def extract_pdf_layout(storage_path: str) -> ExtractedDocument:
+    file_path = Path(storage_path)
+
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Document not found: {storage_path}"
+        )
+
+    pages = []
+
+    with pymupdf.open(file_path) as pdf:
+        for page in pdf:
+            native_text = page.get_text("text", sort=True).strip()
+
+            has_images = bool(
+                page.get_image_info(xrefs=True)
+            )
+
+            text_page = None
+
+            if settings.OCR_ENABLED:
+                needs_full_ocr = (
+                    len(native_text) < settings.OCR_MIN_TEXT_LENGTH
+                )
+
+                needs_partial_ocr = (
+                    not needs_full_ocr and has_images
+                )
+
+                if needs_full_ocr or needs_partial_ocr:
+                    _configure_ocr()
+
+                    text_page = page.get_textpage_ocr(
+                        language=settings.OCR_LANGUAGE,
+                        dpi=settings.OCR_DPI,
+                        full=needs_full_ocr
+                    )
+
+            page_data = page.get_text(
+                "dict",
+                sort=True,
+                textpage=text_page
+            )
+
+            extracted_page = ExtractedPage(
+                page_number=page.number + 1,
+                width=page.rect.width,
+                height=page.rect.height
+            )
+
+            # Detect tables first so their text isn't duplicated
+            # as ordinary text blocks.
+            table_blocks = []
+            table_bboxes = []
+
+            try:
+                detected_tables = page.find_tables()
+
+                for table in detected_tables.tables:
+                    rows = [
+                        [
+                            str(cell).strip() if cell is not None else ""
+                            for cell in row
+                        ]
+                        for row in table.extract()
+                    ]
+
+                    rows = [
+                        row for row in rows
+                        if any(cell for cell in row)
+                    ]
+
+                    if not rows:
+                        continue
+
+                    bbox = tuple(float(v) for v in table.bbox)
+
+                    table_bboxes.append(bbox)
+
+                    table_text = "\n".join(
+                        " | ".join(row)
+                        for row in rows
+                    )
+
+                    table_blocks.append(
+                        ExtractedBlock(
+                            block_index=0,
+                            block_type="table",
+                            text=table_text,
+                            bbox=bbox,
+                            table_rows=rows
+                        )
+                    )
+
+            except Exception:
+                # Keep ordinary text extraction available if
+                # table detection fails on an unusual PDF.
+                pass
+
+            # Extract ordinary text blocks.
+            for block in page_data.get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+
+                bbox = tuple(
+                    float(value)
+                    for value in block["bbox"]
+                )
+
+                # Skip text already represented by a table.
+                center_x = (bbox[0] + bbox[2]) / 2
+                center_y = (bbox[1] + bbox[3]) / 2
+
+                inside_table = any(
+                    x0 <= center_x <= x1
+                    and y0 <= center_y <= y1
+                    for x0, y0, x1, y1 in table_bboxes
+                )
+
+                if inside_table:
+                    continue
+
+                lines = block.get("lines", [])
+
+                block_text = "\n".join(
+                    "".join(
+                        span.get("text", "")
+                        for span in line.get("spans", [])
+                    )
+                    for line in lines
+                ).strip()
+
+                if not block_text:
+                    continue
+
+                extracted_page.blocks.append(
+                    ExtractedBlock(
+                        block_index=0,
+                        block_type="text",
+                        text=block_text,
+                        bbox=bbox
+                    )
+                )
+
+            extracted_page.blocks.extend(table_blocks)
+
+            # Correct the reading order after collecting all blocks.
+            extracted_page.blocks = _order_pdf_blocks(
+                extracted_page.blocks,
+                extracted_page.width
+            )
+
+            # Reassign indexes after ordering.
+            for index, block in enumerate(extracted_page.blocks):
+                block.block_index = index
+
+            pages.append(extracted_page)
+
+    return ExtractedDocument(pages=pages)
+
+def _order_pdf_blocks(
+    blocks: list[ExtractedBlock],
+    page_width: float
+) -> list[ExtractedBlock]:
+
+    sorted_blocks = sorted(
+        blocks,
+        key=lambda block: (block.bbox[1], block.bbox[0])
+    )
+
+    text_blocks = [
+        block for block in sorted_blocks
+        if block.block_type == "text"
+    ]
+
+    midpoint = page_width / 2
+
+    left_blocks = [
+        block for block in text_blocks
+        if (block.bbox[0] + block.bbox[2]) / 2 < midpoint
+    ]
+
+    right_blocks = [
+        block for block in text_blocks
+        if (block.bbox[0] + block.bbox[2]) / 2 >= midpoint
+    ]
+
+    if len(left_blocks) < 2 or len(right_blocks) < 2:
+        return sorted_blocks
+
+    shared_top = max(
+        min(block.bbox[1] for block in left_blocks),
+        min(block.bbox[1] for block in right_blocks)
+    )
+
+    shared_bottom = min(
+        max(block.bbox[3] for block in left_blocks),
+        max(block.bbox[3] for block in right_blocks)
+    )
+
+    if shared_bottom <= shared_top:
+        return sorted_blocks
+
+    column_blocks = [
+        block for block in text_blocks
+        if block.bbox[1] <= shared_bottom
+        and block.bbox[3] >= shared_top
+    ]
+
+    column_ids = {id(block) for block in column_blocks}
+
+    # Keep full-width and non-column blocks in their original
+    # vertical positions. Insert the two columns at the first
+    # column block's position.
+    column_left = sorted(
+        [
+            block for block in column_blocks
+            if (block.bbox[0] + block.bbox[2]) / 2 < midpoint
+        ],
+        key=lambda block: block.bbox[1]
+    )
+
+    column_right = sorted(
+        [
+            block for block in column_blocks
+            if (block.bbox[0] + block.bbox[2]) / 2 >= midpoint
+        ],
+        key=lambda block: block.bbox[1]
+    )
+
+    ordered = []
+    inserted_columns = False
+
+    for block in sorted_blocks:
+        if id(block) in column_ids:
+            if not inserted_columns:
+                ordered.extend(column_left)
+                ordered.extend(column_right)
+                inserted_columns = True
+            continue
+
+        ordered.append(block)
+
+    return ordered
+
 
 def _configure_ocr() -> None:
     if not settings.OCR_ENABLED:
