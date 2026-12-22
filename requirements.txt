@@ -19,3 +19,7 @@ qdrant-client
 prometheus-client
 
 pytest
+
+openpyxl
+xlrd
+lxml

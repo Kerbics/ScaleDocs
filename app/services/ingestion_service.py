@@ -2,6 +2,9 @@ import os
 from pathlib import Path
 
 import pymupdf
+import xlrd
+from openpyxl import load_workbook
+from lxml import html
 
 from app.core.config import settings
 from docx import Document as DocxDocument
@@ -54,6 +57,8 @@ def extract_text(storage_path: str, content_type: str) -> str:
 
     if not file_path.exists():
         raise FileNotFoundError(f"Document not found: {storage_path}")
+
+    content_type = (content_type or "").lower().split(";")[0].strip()
 
     if content_type == "text/plain":
         return file_path.read_text(encoding="utf-8")
@@ -129,7 +134,155 @@ def extract_text(storage_path: str, content_type: str) -> str:
 
         return "\n\n".join(content)
 
+    elif content_type == (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    ):
+        return _extract_xlsx_text(storage_path)
+
+    elif content_type == "application/vnd.ms-excel":
+        return _extract_xls_text(storage_path)
+
+    elif content_type in {"text/html", "application/xhtml+xml"}:
+        return _extract_html_text(storage_path)
+
     raise ValueError(f"Unsupported content type: {content_type}")
+
+def _extract_xlsx_text(storage_path: str) -> str:
+    workbook = load_workbook(
+        storage_path,
+        read_only=True,
+        data_only=True
+    )
+
+    output = []
+
+    try:
+        for sheet in workbook.worksheets:
+            rows = []
+
+            for row in sheet.iter_rows(values_only=True):
+                values = []
+
+                for value in row:
+                    if isinstance(value, float) and value.is_integer():
+                        value = int(value)
+
+                    values.append(
+                        str(value).strip() if value is not None else ""
+                    )
+
+                if any(values):
+                    rows.append(" | ".join(values))
+
+            if rows:
+                output.append(
+                    f"[Sheet: {sheet.title}]\n" +
+                    "\n".join(rows)
+                )
+    finally:
+        workbook.close()
+
+    return "\n\n".join(output)
+
+def _extract_xls_text(storage_path: str) -> str:
+    workbook = xlrd.open_workbook(
+        storage_path,
+        on_demand=True
+    )
+
+    output = []
+
+    try:
+        for sheet in workbook.sheets():
+            rows = []
+
+            for row_index in range(sheet.nrows):
+
+                values = []
+
+                for col_index in range(sheet.ncols):
+                    cell = sheet.cell(row_index, col_index)
+                    value = cell.value
+
+                    if (
+                        cell.ctype == xlrd.XL_CELL_NUMBER
+                        and isinstance(value, float)
+                        and value.is_integer()
+                    ):
+                        value = int(value)
+
+                    values.append(str(value).strip() if value is not None and value != "" else "")
+
+                if any(values):
+                    rows.append(" | ".join(values))
+
+            if rows:
+                output.append(
+                    f"[Sheet: {sheet.name}]\n" +
+                    "\n".join(rows)
+                )
+    finally:
+        workbook.release_resources()
+
+    return "\n\n".join(output)
+
+def _extract_html_text(storage_path: str) -> str:
+    with open(storage_path, "r", encoding="utf-8", errors="replace") as file:
+        content = file.read()
+
+    if not content.strip():
+        return ""
+
+    try:
+        document = html.fromstring(content)
+    except Exception as exc:
+        raise ValueError(
+            f"Unable to parse HTML document: {exc}"
+        ) from exc
+
+    for element in document.xpath(
+        "//script | //style | //noscript | //template"
+    ):
+        element.drop_tree()
+
+    output = []
+
+    for element in document.iter():
+        tag = element.tag
+
+        if not isinstance(tag, str):
+            continue
+
+        tag = tag.lower()
+
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li"}:
+
+            if tag == "li":
+                text = " ".join(
+                    part.strip()
+                    for part in element.xpath(".//text()[not(ancestor::li[ancestor::li])]")
+                    if part.strip()
+                ).strip()
+            else:
+                text = " ".join(element.itertext()).strip()
+
+            if text:
+                output.append(text)
+
+        elif tag == "tr":
+            cells = element.xpath("./th | ./td")
+
+            values = [
+                " ".join(cell.itertext()).strip()
+                for cell in cells
+            ]
+
+            if any(values):
+                output.append(" | ".join(values))
+
+    return "\n\n".join(output)
+
+
 
 def extract_pdf_layout(storage_path: str) -> ExtractedDocument:
     file_path = Path(storage_path)

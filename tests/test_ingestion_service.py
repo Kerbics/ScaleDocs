@@ -2,6 +2,7 @@ import pytest
 import pymupdf
 
 from docx import Document as DocxDocument
+from openpyxl import Workbook
 
 from app.services.ingestion_service import extract_text, extract_pdf_layout
 
@@ -331,3 +332,131 @@ def test_extract_pdf_layout_preserves_columns_and_table(tmp_path):
     assert block_texts.index(table_blocks[0].text) < block_texts.index(
         "This paragraph appears below the table."
     )
+
+def test_extract_xlsx_preserves_sheet_names_and_rows(tmp_path):
+    file_path = tmp_path / "sample.xlsx"
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Employees"
+
+    sheet.append(["Name", "Department"])
+    sheet.append(["Abhinav", "Engineering"])
+    sheet.append(["Rahul", "Finance"])
+
+    second_sheet = workbook.create_sheet("Summary")
+    second_sheet.append(["Total Employees", 2])
+
+    workbook.save(file_path)
+    workbook.close()
+
+    result = extract_text(
+        str(file_path),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+
+    assert "[Sheet: Employees]" in result
+    assert "Name | Department" in result
+    assert "Abhinav | Engineering" in result
+    assert "[Sheet: Summary]" in result
+    assert "Total Employees | 2" in result
+
+
+def test_extract_html_preserves_headings_paragraphs_and_tables(tmp_path):
+    file_path = tmp_path / "sample.html"
+
+    file_path.write_text(
+        """
+        <html>
+            <body>
+                <h1>Employee Report</h1>
+                <p>Quarterly performance report.</p>
+                <table>
+                    <tr><th>Name</th><th>Score</th></tr>
+                    <tr><td>Abhinav</td><td>95</td></tr>
+                </table>
+                <script>ignore_this_script()</script>
+                <style>.hidden { display: none; }</style>
+            </body>
+        </html>
+        """,
+        encoding="utf-8"
+    )
+
+    result = extract_text(str(file_path), "text/html")
+
+    assert "Employee Report" in result
+    assert "Quarterly performance report." in result
+    assert "Name | Score" in result
+    assert "Abhinav | 95" in result
+    assert "ignore_this_script" not in result
+    assert ".hidden" not in result
+
+
+def test_extract_html_accepts_xhtml_mime_type(tmp_path):
+    file_path = tmp_path / "sample.html"
+    file_path.write_text(
+        "<html><body><h1>XHTML Report</h1></body></html>",
+        encoding="utf-8"
+    )
+
+    result = extract_text(str(file_path), "application/xhtml+xml")
+
+    assert "XHTML Report" in result
+
+
+def test_extract_xls_preserves_sheet_names_and_rows(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import app.services.ingestion_service as ingestion_service
+
+    file_path = tmp_path / "sample.xls"
+    file_path.write_bytes(b"mock xls content")
+
+    data = [
+        ["Name", "Department"],
+        ["Abhinav", "Engineering"]
+    ]
+
+    fake_sheet = SimpleNamespace(
+        name="Employees",
+        nrows=2,
+        ncols=2,
+        cell=lambda row, col: SimpleNamespace(
+            ctype=1,
+            value=data[row][col]
+        )
+    )
+
+    class FakeWorkbook:
+        def sheets(self):
+            return [fake_sheet]
+
+        def release_resources(self):
+            pass
+
+    monkeypatch.setattr(
+        ingestion_service.xlrd,
+        "open_workbook",
+        lambda *args, **kwargs: FakeWorkbook()
+    )
+
+    result = extract_text(
+        str(file_path),
+        "application/vnd.ms-excel"
+    )
+
+    assert "[Sheet: Employees]" in result
+    assert "Name | Department" in result
+    assert "Abhinav | Engineering" in result
+
+
+def test_extract_text_normalizes_content_type_parameters(tmp_path):
+    file_path = tmp_path / "sample.txt"
+    file_path.write_text("Hello ScaleDocs", encoding="utf-8")
+
+    result = extract_text(
+        str(file_path),
+        "text/plain; charset=utf-8"
+    )
+
+    assert result == "Hello ScaleDocs"

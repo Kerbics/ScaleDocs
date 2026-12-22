@@ -33,7 +33,11 @@ def upload_document(
     allowed_types = {
         "application/pdf",
         "text/plain",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-excel",
+        "text/html",
+        "application/xhtml+xml",
     }
 
     if file.content_type not in allowed_types:
